@@ -169,7 +169,49 @@ def verify_pilot(out_dir: str | Path, expected_tasks: int = 3) -> list[str]:
       * no record ended with an environment problem: status 'error' or termination_reason 'infra_error'.
     """
     # TODO(Pre-flight 3 – pilot check): implement the pilot checks listed in the docstring
-    raise NotImplementedError("TODO(Pre-flight 3 – pilot check)")
+    path = Path(out_dir) / "results.jsonl"
+    if not path.is_file():
+        return [f"{path.as_posix()} does not exist"]
+    try:
+        recs = read_jsonl(path)
+    except (json.JSONDecodeError, OSError) as exc:
+        return [f"results.jsonl is not valid JSONL: {exc}"]
+    problems = []
+    task_ids = {r.get("task_id") for r in recs}
+    if len(task_ids) != expected_tasks:
+        problems.append(f"expected {expected_tasks} distinct task ids, found {len(task_ids)}")
+    fresh = fresh_db_hash()
+
+    def isint(x):
+        return isinstance(x, int) and not isinstance(x, bool)
+
+    for i, r in enumerate(recs):
+        where = f"record {i} ({r.get('task_id')}/trial {r.get('trial')}/attempt {r.get('attempt')})"
+        schema_ok = True
+        for key, typ in PILOT_REQUIRED.items():
+            if key not in r:
+                problems.append(f"{where}: missing field '{key}'")
+                schema_ok = False
+            elif not isinstance(r[key], typ) or isinstance(r[key], bool):
+                problems.append(f"{where}: field '{key}' has wrong type {type(r[key]).__name__}")
+                schema_ok = False
+        if not schema_ok:
+            continue
+        if r["status"] not in {"pass", "fail", "error"}:
+            problems.append(f"{where}: invalid status {r['status']!r}")
+        for key in ("input", "cached_input", "output"):
+            if not isint(r["agent_tokens"].get(key)):
+                problems.append(f"{where}: agent_tokens.{key} missing or not an int")
+        for key in ("input", "output"):
+            if not isint(r["sim_tokens"].get(key)):
+                problems.append(f"{where}: sim_tokens.{key} missing or not an int")
+        if r["initial_db_hash"] != fresh:
+            problems.append(f"{where}: started from a DIRTY database (initial_db_hash "
+                            f"{r['initial_db_hash'][:12]}… != fresh {fresh[:12]}…)")
+        if r["status"] == "error" or r.get("termination_reason") == "infra_error":
+            problems.append(f"{where}: environment problem (status={r['status']}, "
+                            f"termination_reason={r.get('termination_reason')})")
+    return problems
 
 
 def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: float,
@@ -185,4 +227,29 @@ def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: flo
     minutes (1 decimal) or the budget figures.
     """
     # TODO(Pre-flight 4 – fallback rule): decide whether to switch to BFCL multi-turn
-    raise NotImplementedError("TODO(Pre-flight 4 – fallback rule)")
+    events = sorted(health_events, key=lambda e: datetime.fromisoformat(e["ts"]))
+    longest, longest_span, start, last = 0.0, None, None, None
+    for e in events:
+        ts = datetime.fromisoformat(e["ts"])
+        if e["ok"]:
+            start = last = None
+            continue
+        if start is None:
+            start = ts
+        last = ts
+        dur = (last - start).total_seconds() / 60.0
+        if longest_span is None or dur > longest:
+            longest, longest_span = dur, (start, last)
+    over_budget = spent_usd > budget_usd
+    sim_down = longest > window_min
+    streak_txt = (f"longest continuous simulator failure streak = {longest:.1f} min"
+                  + (f" ({longest_span[0].isoformat()} -> {longest_span[1].isoformat()})" if longest_span else "")
+                  + f" vs threshold > {window_min:.1f} min")
+    budget_txt = f"spend {spent_usd:.2f} USD vs budget {budget_usd:.2f} USD"
+    if sim_down and over_budget:
+        return True, f"Switch to BFCL multi-turn: {streak_txt} and {budget_txt} (over budget)."
+    if sim_down:
+        return True, f"Switch to BFCL multi-turn: {streak_txt}; {budget_txt}."
+    if over_budget:
+        return True, f"Switch to BFCL multi-turn: {budget_txt} (over budget); {streak_txt}."
+    return False, f"Stay on tau2-bench retail: {streak_txt}; {budget_txt}."

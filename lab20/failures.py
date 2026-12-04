@@ -18,12 +18,13 @@ Evaluation order: 5a -> 4 -> 2 -> 1 -> 5b -> 3 -> Other (MECE by construction).
 """
 from __future__ import annotations
 
+import copy
 from collections import Counter
 
 from benchmarks.tau2_bench_lite import RetailEnv, WRITE_TOOLS, load_fresh_db
 
 from . import audit
-from .common import FAILURE_BUCKETS, OTHER_BUCKET, tool_calls_with_results
+from .common import FAILURE_BUCKETS, OTHER_BUCKET, tool_calls_with_results, user_messages
 from .ofat import final_attempts
 from .policy_rules import check_action
 
@@ -35,14 +36,49 @@ def classify_failure(rec: dict, task: dict, rules: dict, fresh_db: dict | None =
     fresh_db = fresh_db or load_fresh_db()
     calls = tool_calls_with_results(rec)
     good_writes = audit.successful_write_calls(rec)
+    infra = FAILURE_BUCKETS[4]
     # TODO(Block 3.8 – failure rules: infra & simulator): rules 5a and 4
-    raise NotImplementedError("TODO(Block 3.8 – failure rules: infra & simulator)")
+    if rec["status"] == "error" or rec.get("termination_reason") in {"infra_error", "max_turns"}:
+        return infra, (f"5a: status={rec['status']}, termination_reason={rec.get('termination_reason')}"
+                       + (f", error={rec.get('error')}" if rec.get("error") else ""))
+    drift = audit.sim_drift_evidence(rec, task, fresh_db, rules)
+    if drift:
+        return FAILURE_BUCKETS[3], f"4: simulator drift - {drift}"
+    if audit.has_uncertainty(rec, rules):
+        quote = next(m for m in user_messages(rec)
+                     if any(mk in m.lower() for mk in rules["uncertainty_markers"]))
+        return FAILURE_BUCKETS[3], f"4: user could not resolve the request: \"{quote[:60]}\""
     # TODO(Block 3.9 – failure rule: tool error): rule 2 (unrecovered tool error)
-    raise NotImplementedError("TODO(Block 3.9 – failure rule: tool error)")
+    for i, (tc, res) in enumerate(calls):
+        if tc["name"] not in WRITE_TOOLS or not str(res).startswith("Error"):
+            continue
+        recovered = any(later["name"] == tc["name"] and not str(later_res).startswith("Error")
+                        for later, later_res in calls[i + 1:])
+        if not recovered:
+            return FAILURE_BUCKETS[1], (f"2: {tc['name']} ({tc['id']}) returned \"{str(res)[:90]}\" and was never "
+                                        f"retried successfully; args={tc['arguments']}")
     # TODO(Block 3.10 – failure rule: policy): rule 1 (replay, check before applying each write)
-    raise NotImplementedError("TODO(Block 3.10 – failure rule: policy)")
+    env = RetailEnv(db=copy.deepcopy(fresh_db))
+    for tc in good_writes:
+        violated = check_action(env.db, tc["name"], tc["arguments"])
+        if violated:
+            return FAILURE_BUCKETS[0], (f"1: {tc['name']} ({tc['id']}) violates {', '.join(violated)}; "
+                                        f"args={tc['arguments']}")
+        env.call(tc["name"], tc["arguments"])
     # TODO(Block 3.11 – failure rules: truncation & state): rule 5b, rule 3, else Other
-    raise NotImplementedError("TODO(Block 3.11 – failure rules: truncation & state)")
+    if not good_writes and any(TRUNC in str(m["content"]) for m in rec["messages"] if m["role"] == "tool"):
+        n_trunc = sum(TRUNC in str(m["content"]) for m in rec["messages"] if m["role"] == "tool")
+        return infra, (f"5b: {n_trunc} tool output(s) cut by the harness ('{TRUNC}') and no successful "
+                       f"write call (termination_reason={rec.get('termination_reason')})")
+    golden_writes = [a for a in task["golden_actions"] if a["name"] in WRITE_TOOLS]
+    golden_orders = {a["arguments"].get("order_id") for a in task["golden_actions"]}
+    stray = sorted({tc["arguments"].get("order_id") for tc in good_writes} - golden_orders)
+    if len(good_writes) < len(golden_writes) or stray:
+        why = (f"{len(good_writes)} successful write(s) < {len(golden_writes)} golden write(s)"
+               if len(good_writes) < len(golden_writes) else f"wrote to order(s) {stray} that no golden action touches")
+        return FAILURE_BUCKETS[2], f"3: {why} (termination_reason={rec.get('termination_reason')})"
+    return OTHER_BUCKET, (f"no rule fired: {len(good_writes)} successful write(s) vs {len(golden_writes)} golden, "
+                          f"termination_reason={rec.get('termination_reason')}")
 
 
 def failure_breakdown(records: list[dict], tasks: dict, rules: dict) -> list[dict]:
@@ -63,4 +99,15 @@ def prioritise(rows: list[dict], leverage: dict[str, float]) -> list[dict]:
     bucket, count, share (= count / total failures, round 4), leverage, priority_score (= share * leverage,
     round 4), rank (1 = highest score; ties broken by higher count, then bucket name). Sorted by rank."""
     # TODO(Block 3.12 – prioritisation): Frequency x Fix-Leverage ranking
-    raise NotImplementedError("TODO(Block 3.12 – prioritisation)")
+    counts = Counter(r["bucket"] for r in rows)
+    total = sum(counts.values())
+    out = []
+    for bucket in FAILURE_BUCKETS + [OTHER_BUCKET]:
+        share = round(counts[bucket] / total, 4) if total else 0.0
+        lev = float(leverage.get(bucket, 0.0))
+        out.append({"bucket": bucket, "count": counts[bucket], "share": share, "leverage": lev,
+                    "priority_score": round(share * lev, 4)})
+    out.sort(key=lambda p: (-p["priority_score"], -p["count"], p["bucket"]))
+    for rank, p in enumerate(out, start=1):
+        p["rank"] = rank
+    return out
